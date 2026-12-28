@@ -8,6 +8,8 @@
 """
 import os
 
+import gradio as gr
+
 from autoeditor.config import (
     NAS_INPUT_DIR,
     NAS_OUTPUT_DIR,
@@ -16,6 +18,11 @@ from autoeditor.config import (
     NAS_ROOT,
 )
 from autoeditor.ui import demo
+
+# NAS 上的大文件（MP4/ZIP）必须当静态文件直接流式提供：
+# 否则 Gradio 的 File 输出会先 hash + 复制整份文件到缓存（在事件循环线程里同步读盘），
+# NAS 慢的时候整个服务会被这一个点击卡死。
+gr.set_static_paths([NAS_OUTPUT_DIR, NAS_INPUT_DIR, SRT_DIR, FINISHED_VIDEO_ROOT, NAS_ROOT])
 
 if __name__ == "__main__":
     # Gradio 只能返回当前工作目录、/tmp 或 allowed_paths 里的文件。

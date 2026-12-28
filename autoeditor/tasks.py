@@ -193,8 +193,34 @@ class JobQueue:
 JOB_QUEUE = JobQueue()
 
 
-def job_state_to_outputs(state=None, empty_updates=False):
-    """把持久化任务状态转换成 Gradio 输出。"""
+def _safe_path_exists(path, timeout=2.0):
+    """带超时的 os.path.exists。
+
+    NAS（CIFS）卡住时 os.path.exists 会无限期停在 D 状态，把 Gradio 的队列线程堵死，
+    整个页面看起来就「卡死」了。这里放到守护线程里检查，超时按不存在处理。
+    """
+    if not path:
+        return False
+    result = {"exists": False}
+
+    def _check():
+        try:
+            result["exists"] = os.path.exists(path)
+        except Exception:
+            result["exists"] = False
+
+    t = threading.Thread(target=_check, daemon=True, name="path-exists-check")
+    t.start()
+    t.join(timeout)
+    return bool(result["exists"]) if not t.is_alive() else False
+
+
+def job_state_to_outputs(state=None, empty_updates=False, check_file=True):
+    """把持久化任务状态转换成 Gradio 输出。
+
+    check_file=False（5 秒自动轮询用）：完全不碰 NAS 文件做存在性检查，
+    避免 CIFS 卡住时把轮询线程堵死。
+    """
     state = state or load_job_state()
     if not state:
         if empty_updates:
@@ -247,7 +273,7 @@ def job_state_to_outputs(state=None, empty_updates=False):
     if status == "running":
         return text, gr.update(), html
 
-    if file_path and os.path.exists(file_path):
+    if check_file and file_path and _safe_path_exists(file_path):
         return text, file_path, html
 
     return text, gr.update(), html
@@ -255,17 +281,17 @@ def job_state_to_outputs(state=None, empty_updates=False):
 
 def refresh_background_job_status():
     # 手动刷新：完成后会把文件放到下载区。
-    return job_state_to_outputs(empty_updates=True)
+    return job_state_to_outputs(empty_updates=True, check_file=True)
 
 
 def refresh_background_job_status_light():
     # 自动轮询：只更新文字和进度条，不反复把 ZIP/MP4 文件塞进 File 组件。
-    # 否则大文件每几秒被前端处理一次，页面很容易一直转圈/卡死。
+    # 更不能在这里碰 NAS（os.path.exists 在 CIFS 卡住时会永久阻塞，堵死整个队列）。
     state = load_job_state()
     if not state:
         return gr.update(), gr.update(), gr.update()
 
-    text, _file_value, html = job_state_to_outputs(state)
+    text, _file_value, html = job_state_to_outputs(state, check_file=False)
     return text, gr.update(), html
 
 
