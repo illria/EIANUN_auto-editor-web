@@ -1,0 +1,18 @@
+# 本地运行状态（任务进度、日志、临时文件）
+runtime/
+tmp/
+*.log
+
+# 配置文件里保存了 API Key，不要提交；部署时从 api_config.example.json 复制
+api_config.json
+
+# Python
+venv/
+.venv/
+__pycache__/
+*.pyc
+
+# 编辑器 / 系统
+.DS_Store
+.idea/
+.vscode/

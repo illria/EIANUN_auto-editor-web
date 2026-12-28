@@ -1,0 +1,16 @@
+# Python 3.12
+gradio==6.13.0
+auto-editor==29.3.1
+faster-whisper==1.2.1
+soundfile==0.13.1
+numpy==2.4.4
+requests==2.33.1
+modal==1.4.3
+
+# 无 GPU 的机器装 CPU 版 torch：
+#   pip install torch==2.11.0 torchaudio==2.11.0 --index-url https://download.pytorch.org/whl/cpu
+torch==2.11.0
+torchaudio==2.11.0
+
+# 系统依赖（不通过 pip）：
+#   ffmpeg / ffprobe 6.1+（VAAPI 硬件编码需要 Intel 核显 + iHD 驱动 /dev/dri/renderD128）

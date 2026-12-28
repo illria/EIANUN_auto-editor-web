@@ -1,0 +1,382 @@
+--- /mnt/data/app_nas(1).py	2026-06-04 16:15:37.029998030 +0000
++++ /mnt/data/app_nas_modal.py	2026-06-04 16:18:26.146372901 +0000
+@@ -1253,6 +1253,122 @@
+     )
+ 
+ 
++
++
++# ================= Modal GPU ASR：新增可选云端 faster-whisper，不影响原 API/本地流程 =================
++MODAL_ASR_MODE_AUTO = "自动：小视频 API / 大视频 Modal GPU"
++MODAL_ASR_MODE_FORCE = "强制 Modal GPU"
++MODAL_ASR_APP_NAME = os.environ.get("MODAL_ASR_APP_NAME", "auto-editor-modal-asr")
++MODAL_ASR_FUNCTION_NAME = os.environ.get("MODAL_ASR_FUNCTION_NAME", "transcribe_audio_bytes")
++MODAL_ASR_TIMEOUT_SEC = int(os.environ.get("MODAL_ASR_TIMEOUT_SEC", "3600"))
++MODAL_ASR_MAX_INLINE_MB = float(os.environ.get("MODAL_ASR_MAX_INLINE_MB", "180"))
++
++
++def _asr_engine_label(engine):
++    return {
++        "api": "API",
++        "local": "本地",
++        "modal": "Modal GPU"
++    }.get(engine, str(engine))
++
++
++def transcribe_with_modal(audio_path, modal_model_name, local_language):
++    """
++    把已经抽取好的 16kHz 单声道 FLAC 发送到已部署的 Modal GPU worker。
++    这只是新增选项：如果不选择 Modal，原有 API/本地 faster-whisper 完全不受影响。
++    """
++    try:
++        import modal
++    except Exception as e:
++        raise RuntimeError(
++            "当前 Python 环境未安装 modal，无法调用 Modal GPU ASR。\n"
++            "请在本机 venv 执行：python -m pip install -U modal\n"
++            "并执行：python -m modal setup\n"
++            f"原始错误: {e}"
++        )
++
++    if not os.path.exists(audio_path):
++        raise RuntimeError(f"Modal ASR 输入音频不存在: {audio_path}")
++
++    audio_mb = os.path.getsize(audio_path) / 1024 / 1024
++    if audio_mb > MODAL_ASR_MAX_INLINE_MB:
++        raise RuntimeError(
++            f"抽取后的 FLAC 为 {audio_mb:.1f}MB，超过 MODAL_ASR_MAX_INLINE_MB={MODAL_ASR_MAX_INLINE_MB:.1f}MB。\n"
++            "可先把环境变量 MODAL_ASR_MAX_INLINE_MB 调大，或改用 API/本地模式。"
++        )
++
++    model_name = (modal_model_name or LOCAL_ASR_DEFAULT_MODEL or "small").strip()
++    language = None if not local_language or local_language == "auto" else local_language
++
++    started = time.time()
++    with open(audio_path, "rb") as f:
++        audio_bytes = f.read()
++
++    log(
++        "开始 Modal GPU ASR: "
++        f"app={MODAL_ASR_APP_NAME}, function={MODAL_ASR_FUNCTION_NAME}, "
++        f"model={model_name}, language={local_language}, audio={audio_mb:.2f}MB"
++    )
++
++    fn = modal.Function.from_name(MODAL_ASR_APP_NAME, MODAL_ASR_FUNCTION_NAME)
++    try:
++        fn = fn.with_options(timeout=MODAL_ASR_TIMEOUT_SEC)
++    except Exception:
++        # 兼容旧 SDK：没有 with_options 时直接 remote。
++        pass
++
++    result = fn.remote(
++        audio_bytes,
++        filename=os.path.basename(audio_path),
++        model_name=model_name,
++        language=language,
++        beam_size=1,
++        vad_filter=True
++    )
++
++    elapsed = time.time() - started
++    if not isinstance(result, dict):
++        raise RuntimeError(f"Modal ASR 返回格式异常: {type(result)}")
++    if not result.get("ok", False):
++        raise RuntimeError(result.get("error") or "Modal ASR 未返回成功状态")
++
++    raw_segments = result.get("segments") or []
++    words = result.get("words") or []
++    fallback_text = result.get("text") or ""
++    meta = result.get("meta") or {}
++
++    if words:
++        words_ok, words_reason = validate_word_timestamps(words, meta.get("duration"))
++        if words_ok:
++            word_segments = build_caption_segments_from_words(words)
++            caption_ok, caption_reason = validate_caption_segments_for_srt(word_segments, meta.get("duration"))
++            if caption_ok:
++                return word_segments, fallback_text, (
++                    "☁️ 已使用 Modal GPU faster-whisper（word 时间戳短字幕模式）\n"
++                    f"模型: {model_name} / device=cuda / compute=float16\n"
++                    f"语言: {meta.get('language', 'unknown')} / 置信度: {float(meta.get('language_probability', 0) or 0):.2f}\n"
++                    f"音频: {audio_mb:.2f}MB / 远程耗时: {float(meta.get('elapsed', elapsed) or elapsed):.1f}s / 总耗时: {elapsed:.1f}s"
++                )
++            words_reason = f"word 生成字幕异常：{caption_reason}"
++        segments = normalize_asr_segments(raw_segments)
++        if segments:
++            return segments, fallback_text, (
++                "☁️ 已使用 Modal GPU faster-whisper（words 异常，已回退 segment 时间轴）\n"
++                f"原因: {words_reason}\n"
++                f"模型: {model_name} / device=cuda / compute=float16\n"
++                f"语言: {meta.get('language', 'unknown')} / 置信度: {float(meta.get('language_probability', 0) or 0):.2f}\n"
++                f"音频: {audio_mb:.2f}MB / 远程耗时: {float(meta.get('elapsed', elapsed) or elapsed):.1f}s / 总耗时: {elapsed:.1f}s"
++            )
++
++    segments = normalize_asr_segments(raw_segments)
++    return segments, fallback_text, (
++        "☁️ 已使用 Modal GPU faster-whisper（segment 时间轴）\n"
++        f"模型: {model_name} / device=cuda / compute=float16\n"
++        f"语言: {meta.get('language', 'unknown')} / 置信度: {float(meta.get('language_probability', 0) or 0):.2f}\n"
++        f"音频: {audio_mb:.2f}MB / 远程耗时: {float(meta.get('elapsed', elapsed) or elapsed):.1f}s / 总耗时: {elapsed:.1f}s"
++    )
++
++
+ def choose_asr_engine(asr_mode, audio_path, duration):
+     if asr_mode == "强制 API":
+         return "api"
+@@ -1260,11 +1376,17 @@
+     if asr_mode == "强制本地":
+         return "local"
+ 
++    if asr_mode == MODAL_ASR_MODE_FORCE:
++        return "modal"
++
+     audio_mb = os.path.getsize(audio_path) / 1024 / 1024
+ 
+     if audio_mb <= ASR_AUTO_API_MAX_FILE_MB and duration <= ASR_AUTO_API_MAX_DURATION_SEC:
+         return "api"
+ 
++    if asr_mode == MODAL_ASR_MODE_AUTO:
++        return "modal"
++
+     return "local"
+ 
+ 
+@@ -1288,7 +1410,7 @@
+         route_log = (
+             f"🧠 ASR 调度模式: {asr_mode}\n"
+             f"🎧 抽取后音频: {audio_mb:.2f} MB / 时长 {duration:.1f}s\n"
+-            f"🚦 实际选择: {'API' if engine == 'api' else '本地'}"
++            f"🚦 实际选择: {_asr_engine_label(engine)}"
+         )
+ 
+         log(route_log.replace("\n", " | "))
+@@ -1311,6 +1433,28 @@
+                     f"如果要离线本地识别，请先预下载 faster-whisper 模型，或在字幕识别方式里选择【强制本地】。"
+                 )
+ 
++        if engine == "modal":
++            try:
++                segments, fallback_text, modal_log = transcribe_with_modal(tmp_audio, local_model_name, local_language)
++                return segments, fallback_text, f"{route_log}\n{modal_log}"
++            except Exception as e:
++                if asr_mode == MODAL_ASR_MODE_FORCE:
++                    return [], "", f"{route_log}\n⚠️ 强制 Modal GPU 失败: {str(e)}"
++                log(f"Modal GPU ASR 失败，自动回退本地: {e}")
++                try:
++                    segments, fallback_text, local_log = transcribe_with_local(tmp_audio, local_model_name, local_language)
++                    return segments, fallback_text, (
++                        f"{route_log}\n"
++                        f"⚠️ Modal GPU ASR 失败，已自动回退本地 faster-whisper。\n"
++                        f"Modal 错误: {str(e)}\n\n{local_log}"
++                    )
++                except Exception as local_e:
++                    return [], "", (
++                        f"{route_log}\n"
++                        f"⚠️ Modal GPU ASR 失败: {str(e)}\n"
++                        f"⚠️ 本地回退也失败: {str(local_e)}"
++                    )
++
+         try:
+             segments, fallback_text, local_log = transcribe_with_local(tmp_audio, local_model_name, local_language)
+             return segments, fallback_text, f"{route_log}\n{local_log}"
+@@ -1371,7 +1515,7 @@
+     route_log = (
+         f"🧠 ASR 调度模式: {asr_mode}\n"
+         f"🎧 音频块: {audio_mb:.2f} MB / 时长 {duration:.1f}s\n"
+-        f"🚦 实际选择: {'API' if engine == 'api' else '本地'}"
++        f"🚦 实际选择: {_asr_engine_label(engine)}"
+     )
+     if engine == "api":
+         try:
+@@ -1384,6 +1528,23 @@
+                 f"{route_log}\n"
+                 f"⚠️ API 识别失败，已跳过本地回退。\nAPI 错误: {str(e)}"
+             )
++    if engine == "modal":
++        try:
++            segments, fallback_text, modal_log = transcribe_with_modal(audio_path, local_model_name, local_language)
++            return segments, fallback_text, f"{route_log}\n{modal_log}"
++        except Exception as e:
++            if asr_mode == MODAL_ASR_MODE_FORCE:
++                return [], "", f"{route_log}\n⚠️ 强制 Modal GPU 失败: {str(e)}"
++            try:
++                segments, fallback_text, local_log = transcribe_with_local(audio_path, local_model_name, local_language)
++                return segments, fallback_text, (
++                    f"{route_log}\n"
++                    f"⚠️ Modal GPU ASR 失败，已自动回退本地 faster-whisper。\n"
++                    f"Modal 错误: {str(e)}\n\n{local_log}"
++                )
++            except Exception as local_e:
++                return [], "", f"{route_log}\n⚠️ Modal GPU 失败: {str(e)}\n⚠️ 本地回退也失败: {str(local_e)}"
++
+     try:
+         segments, fallback_text, local_log = transcribe_with_local(audio_path, local_model_name, local_language)
+         return segments, fallback_text, f"{route_log}\n{local_log}"
+@@ -7163,6 +7324,79 @@
+         return f'❌ 生成封面失败: {e}', [], None, None, image_prompt
+ 
+ 
++
++
++def generate_standalone_srt_batch_modal(
++    standalone_api_url,
++    standalone_api_key,
++    standalone_api_model,
++    standalone_local_model_name,
++    standalone_local_language,
++    overwrite_existing=False,
++    standalone_polish_srt=False,
++    standalone_llm_url="",
++    standalone_llm_key="",
++    standalone_llm_model="",
++    standalone_llm_provider="自动识别",
++    standalone_polish_level="轻度",
++    standalone_llm_batch_size=6
++):
++    """批量处理 /mnt/nas_videos/input/srt 下所有视频/音频，强制走 Modal GPU ASR。"""
++    files = [x for x in get_srt_video_list() if x and "❌" not in x and "📂" not in x]
++    if not files:
++        return "❌ srt 目录没有可处理的视频/音频文件。", None
++
++    logs = [
++        "🚀 Modal GPU 批量独立字幕开始",
++        f"目录: {SRT_DIR}",
++        f"文件数: {len(files)}",
++        f"覆盖已有 SRT: {'是' if overwrite_existing else '否'}",
++        f"Whisper 模型: {standalone_local_model_name} / 语言: {standalone_local_language}",
++        ""
++    ]
++    generated = []
++    skipped = 0
++    failed = 0
++
++    for idx, filename in enumerate(files, 1):
++        base_name = os.path.splitext(filename)[0]
++        out_path = os.path.join(SRT_DIR, f"{base_name}.srt")
++        logs.append(f"[{idx}/{len(files)}] {filename}")
++        if os.path.exists(out_path) and not overwrite_existing:
++            skipped += 1
++            generated.append(out_path)
++            logs.append(f"  ⏭️ 已存在，跳过: {out_path}")
++            continue
++
++        status, path = generate_standalone_srt(
++            selected_file=filename,
++            standalone_api_url=standalone_api_url,
++            standalone_api_key=standalone_api_key,
++            standalone_api_model=standalone_api_model,
++            standalone_asr_mode=MODAL_ASR_MODE_FORCE,
++            standalone_local_model_name=standalone_local_model_name,
++            standalone_local_language=standalone_local_language,
++            standalone_polish_srt=standalone_polish_srt,
++            standalone_llm_url=standalone_llm_url,
++            standalone_llm_key=standalone_llm_key,
++            standalone_llm_model=standalone_llm_model,
++            standalone_llm_provider=standalone_llm_provider,
++            standalone_polish_level=standalone_polish_level,
++            standalone_llm_batch_size=standalone_llm_batch_size
++        )
++        if path and os.path.exists(path):
++            generated.append(path)
++            logs.append(f"  ✅ 完成: {path}")
++        else:
++            failed += 1
++            logs.append("  ❌ 失败")
++        logs.append("  " + str(status).replace("\n", "\n  ")[:1800])
++        logs.append("")
++
++    logs.append(f"✅ 批量完成：生成/可下载 {len(generated)} 个，跳过 {skipped} 个，失败 {failed} 个。")
++    return "\n".join(logs), generated if generated else None
++
++
+ api_config = load_config()
+ 
+ with gr.Blocks(title="Auto-Editor NAS 版") as demo:
+@@ -7242,16 +7476,18 @@
+ 
+                     with gr.Accordion("🧠 字幕语音识别引擎", open=True):
+                         gr.Markdown(
+-                            f"自动模式：抽取后的 FLAC 音频 ≤ {ASR_AUTO_API_MAX_FILE_MB:.0f}MB 且时长 ≤ {int(ASR_AUTO_API_MAX_DURATION_SEC // 60)} 分钟时优先走 API；"
+-                            "超过后自动切本地。"
+-                            f"本地默认 {LOCAL_ASR_DEFAULT_MODEL} / CPU int8 / {LOCAL_ASR_CPU_THREADS} threads。"
++                            f"原自动模式：抽取后的 FLAC 音频 ≤ {ASR_AUTO_API_MAX_FILE_MB:.0f}MB 且时长 ≤ {int(ASR_AUTO_API_MAX_DURATION_SEC // 60)} 分钟时优先走 API；"
++                            "超过后自动切本地。新增 Modal 模式只在你主动选择时启用；"
++                            f"Modal 会复用下面的 Whisper 模型/语言设置，默认 worker 为 {MODAL_ASR_APP_NAME}.{MODAL_ASR_FUNCTION_NAME}。"
+                         )
+ 
+                         asr_mode = gr.Radio(
+                             choices=[
+                                 "自动：小视频 API / 大视频本地",
++                                MODAL_ASR_MODE_AUTO,
+                                 "强制 API",
+-                                "强制本地"
++                                "强制本地",
++                                MODAL_ASR_MODE_FORCE
+                             ],
+                             value="自动：小视频 API / 大视频本地",
+                             label="字幕识别方式"
+@@ -7381,15 +7617,17 @@
+ 
+                     with gr.Accordion("🎧 独立字幕识别引擎（只影响本模块）", open=True):
+                         gr.Markdown(
+-                            "这里控制独立字幕生成使用 API 还是本地识别。"
+-                            "如果你发现字幕内容和视频不对应，优先使用【强制 API】并确认模型是语音识别模型，"
+-                            "不要填对话模型。"
++                            "这里控制独立字幕生成使用 API、本地识别，或新增的 Modal GPU 识别。"
++                            "如果你发现字幕内容和视频不对应，优先使用【强制 API】并确认模型是语音识别模型；"
++                            "如果是长视频/批量 SRT，可以选择【强制 Modal GPU】。"
+                         )
+                         srt_asr_mode = gr.Radio(
+                             choices=[
+                                 "自动：小视频 API / 大视频本地",
++                                MODAL_ASR_MODE_AUTO,
+                                 "强制 API",
+-                                "强制本地"
++                                "强制本地",
++                                MODAL_ASR_MODE_FORCE
+                             ],
+                             value="强制 API",
+                             label="独立字幕识别方式"
+@@ -7489,7 +7727,13 @@
+                         srt_llm_test_status = gr.Markdown("")
+ 
+                     srt_btn = gr.Button("🚀 生成/优化独立字幕 (.srt)", variant="primary", size="lg")
+-                    srt_status = gr.Textbox(label="生成日志", lines=8)
++                    with gr.Row():
++                        srt_batch_modal_overwrite = gr.Checkbox(
++                            label="Modal 批量时覆盖已有同名 SRT",
++                            value=False
++                        )
++                        srt_batch_modal_btn = gr.Button("☁️ Modal GPU 批量生成 srt 目录全部字幕", variant="secondary")
++                    srt_status = gr.Textbox(label="生成日志", lines=10)
+                     srt_file = gr.File(label="获取字幕文件")
+ 
+                 with gr.TabItem("🏷️ 视频标题生成"):
+@@ -8182,6 +8426,27 @@
+             srt_polish_srt,
+             srt_llm_url,
+             srt_llm_key,
++            srt_llm_model,
++            srt_llm_provider,
++            srt_standalone_polish_level,
++            srt_llm_batch_size
++        ],
++        outputs=[srt_status, srt_file]
++    )
++
++
++    srt_batch_modal_btn.click(
++        fn=generate_standalone_srt_batch_modal,
++        inputs=[
++            srt_api_url,
++            srt_api_key,
++            srt_api_model,
++            srt_local_model_name,
++            srt_local_language,
++            srt_batch_modal_overwrite,
++            srt_polish_srt,
++            srt_llm_url,
++            srt_llm_key,
+             srt_llm_model,
+             srt_llm_provider,
+             srt_standalone_polish_level,

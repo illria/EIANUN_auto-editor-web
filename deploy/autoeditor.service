@@ -1,0 +1,14 @@
+[Unit]
+Description=Auto-Editor NAS Web UI
+After=network.target
+
+[Service]
+# 需要读写 NAS 挂载点，所以用 root 运行（可按需改 User，并把目录 chown 给该用户）
+User=root
+WorkingDirectory=/opt/auto-editor-web
+ExecStart=/opt/auto-editor-web/venv/bin/python app_nas.py
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target
