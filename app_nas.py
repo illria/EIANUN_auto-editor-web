@@ -7397,6 +7397,117 @@ def generate_standalone_srt_batch_modal(
     return "\n".join(logs), generated if generated else None
 
 
+# ================= 配置框刷新（demo.load） =================
+# 以前所有配置框的 value 只在进程启动时用 api_config 快照填一次：在页面里改了模型名并保存，
+# 虽然写进了 api_config.json，但刷新页面后 Gradio 发回的还是启动时的旧值，看起来就是「保存不生效」；
+# 旧值还会被其他 tab 的保存按钮写回磁盘。这里注册 demo.load，每次打开/刷新页面都从磁盘重读配置。
+def _ui_config_refresh_pairs():
+    """返回 [(组件, 磁盘最新配置值), ...]，顺序即 demo.load 的回填顺序。"""
+    cfg = load_config()
+
+    llm_url_v = cfg.get("llm_url", "https://api.openai.com")
+    llm_provider_v = cfg.get("llm_provider", "自动识别")
+    llm_model_v = cfg.get("llm_model", "gpt-5.5")
+    llm_key_v = cfg.get("llm_key", "")
+    llm_preview_v = llm_url_preview_text(llm_url_v, llm_model_v, llm_provider_v)
+    llm_clip_batch_v = int(float(cfg.get("llm_clip_batch_size", 8) or 8))
+    llm_srt_batch_v = int(float(cfg.get("llm_srt_batch_size", 6) or 6))
+
+    asr_url_v = cfg.get("url", "https://api.groq.com/openai/v1/audio/transcriptions")
+    asr_model_v = cfg.get("model", "whisper-large-v3")
+    asr_key_v = cfg.get("key", "")
+
+    title_llm_url_v = cfg.get("title_llm_url") or cfg.get("cover_llm_url") or llm_url_v
+    title_llm_provider_v = cfg.get("title_llm_provider") or cfg.get("cover_llm_provider") or llm_provider_v
+    title_llm_model_v = cfg.get("title_llm_model") or cfg.get("cover_llm_model") or llm_model_v
+    title_llm_key_v = cfg.get("title_llm_key") or cfg.get("cover_llm_key") or llm_key_v
+    title_llm_preview_v = llm_url_preview_text(title_llm_url_v, title_llm_model_v, title_llm_provider_v)
+
+    ts_provider_v = cfg.get("title_search_provider", "关闭")
+    ts_url_v = cfg.get("title_search_url", "")
+    ts_scope_v = cfg.get("title_search_scope", "YouTube + 全网")
+    ts_max_v = int(float(cfg.get("title_search_max_results", 6) or 6))
+    ts_preview_v = title_search_preview_text(ts_provider_v, ts_url_v, ts_scope_v, ts_max_v)
+
+    cover_llm_url_v = cfg.get("cover_llm_url") or llm_url_v
+    cover_llm_provider_v = cfg.get("cover_llm_provider") or llm_provider_v
+    cover_llm_model_v = cfg.get("cover_llm_model") or llm_model_v
+    cover_llm_key_v = cfg.get("cover_llm_key") or llm_key_v
+    cover_llm_preview_v = llm_url_preview_text(cover_llm_url_v, cover_llm_model_v, cover_llm_provider_v)
+
+    img_mode_v = cfg.get("image_api_mode", "Responses image tool")
+    img_resp_model_v = cfg.get("image_response_model", "gpt-5.5")
+    img_url_v = cfg.get("image_url", llm_url_v)
+    img_model_v = cfg.get("image_model", "gpt-image-2")
+    img_key_v = cfg.get("image_key", llm_key_v)
+    img_preview_v = image_url_preview_text(img_mode_v, img_url_v, img_resp_model_v, img_model_v)
+
+    return [
+        # --- AI Engine：对话大模型 ---
+        (llm_url, llm_url_v),
+        (llm_provider, llm_provider_v),
+        (llm_model, llm_model_v),
+        (llm_key, llm_key_v),
+        (llm_url_preview, llm_preview_v),
+        (llm_clip_batch_size, llm_clip_batch_v),
+        (llm_srt_batch_size, llm_srt_batch_v),
+        # --- AI Engine：API 字幕配置中心 ---
+        (api_url, asr_url_v),
+        (api_model, asr_model_v),
+        (api_key, asr_key_v),
+        # --- 独立字幕：ASR API ---
+        (srt_api_url, asr_url_v),
+        (srt_api_model, asr_model_v),
+        (srt_api_key, asr_key_v),
+        # --- 独立字幕：字幕优化 LLM（共用 llm_*） ---
+        (srt_llm_batch_size, llm_srt_batch_v),
+        (srt_llm_url, llm_url_v),
+        (srt_llm_provider, llm_provider_v),
+        (srt_llm_model, llm_model_v),
+        (srt_llm_key, llm_key_v),
+        (srt_llm_url_preview, llm_preview_v),
+        # --- 视频标题：实时搜索 ---
+        (title_enable_realtime_search, ts_provider_v != "关闭"),
+        (title_search_provider, ts_provider_v),
+        (title_search_scope, ts_scope_v),
+        (title_search_max_results, ts_max_v),
+        (title_search_url, ts_url_v),
+        (title_search_key, cfg.get("title_search_key", "")),
+        (title_search_preview, ts_preview_v),
+        # --- 视频标题：标题生成 LLM ---
+        (title_llm_url, title_llm_url_v),
+        (title_llm_provider, title_llm_provider_v),
+        (title_llm_model, title_llm_model_v),
+        (title_llm_key, title_llm_key_v),
+        (title_llm_url_preview, title_llm_preview_v),
+        # --- 成品视频简介/章节 LLM（共用 llm_*） ---
+        (yt_llm_url, llm_url_v),
+        (yt_llm_provider, llm_provider_v),
+        (yt_llm_model, llm_model_v),
+        (yt_llm_key, llm_key_v),
+        (yt_llm_url_preview, llm_preview_v),
+        # --- 成品视频封面：提示词 LLM ---
+        (cover_llm_url, cover_llm_url_v),
+        (cover_llm_provider, cover_llm_provider_v),
+        (cover_llm_model, cover_llm_model_v),
+        (cover_llm_key, cover_llm_key_v),
+        (cover_llm_url_preview, cover_llm_preview_v),
+        # --- 成品视频封面：图片模型 ---
+        (cover_img_api_mode, img_mode_v),
+        (cover_img_response_model, img_resp_model_v),
+        (cover_img_url, img_url_v),
+        (cover_img_model, img_model_v),
+        (cover_img_key, img_key_v),
+        (cover_img_url_preview, img_preview_v),
+    ]
+
+
+def refresh_ui_config_fields():
+    return [value for _, value in _ui_config_refresh_pairs()]
+
+
+
+
 api_config = load_config()
 
 with gr.Blocks(title="Auto-Editor NAS 版") as demo:
@@ -8760,6 +8871,13 @@ with gr.Blocks(title="Auto-Editor NAS 版") as demo:
             yt_llm_provider
         ],
         outputs=[yt_status, yt_file, yt_output]
+    )
+
+    demo.load(
+        fn=refresh_ui_config_fields,
+        inputs=None,
+        outputs=[component for component, _ in _ui_config_refresh_pairs()],
+        queue=False,
     )
 
 
