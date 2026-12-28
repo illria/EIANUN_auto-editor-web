@@ -3,9 +3,9 @@
 基于 [Gradio](https://gradio.app) 的视频粗剪 + 字幕 + 标题/简介/封面一体化工作台。
 部署在 NAS 主机上，浏览器打开就能用：选 `/input` 里的视频 → 自动粗剪 / AI 智能剪辑 → 导出 XML / SRT / MP4 / ZIP，再顺手生成 YouTube 标题、简介章节和封面。
 
-- 主程序：`app_nas.py`（单文件，约 9250 行）
-- 界面：Gradio 6，默认 `0.0.0.0:9191`
-- 剪辑内核：`auto-editor` + FFmpeg（支持 Intel VAAPI 硬件编码）
+- 入口：`app_nas.py`；代码按职责拆成 `autoeditor/` 包（见下方「目录结构」）
+- 界面：Gradio 6，默认 `0.0.0.0:9191`（`AUTOEDITOR_PORT` 可改）
+- 剪辑内核：`auto-editor` + FFmpeg（支持 Intel VAAPI 硬件编码，输出帧率跟随源素材）
 - 字幕：Groq / OpenAI 兼容 API、本地 faster-whisper、Modal GPU 三选一
 
 ## 功能一览
@@ -24,9 +24,23 @@
 ## 目录结构
 
 ```
-app_nas.py                 # Gradio 主程序
+app_nas.py                 # 入口：from autoeditor.ui import demo; demo.launch()
+autoeditor/
+  config.py                # 路径/环境变量、日志、api_config 读写、LLM 端点解析
+  timeline.py              # 纯函数：时间轴换算、XML 帧率、片段合并
+  srt.py                   # 字幕文本清洗、SRT 读写
+  asr.py                   # API / 本地 faster-whisper / Modal GPU 语音识别
+  media.py                 # ffprobe 媒体信息（时长、分辨率、帧率、音轨）
+  llm.py                   # 对话大模型：JSON 解析、智能剪辑、字幕润色、并发批次
+  xml_export.py            # FCP7 XML 生成 / 解析
+  render.py                # FFmpeg 渲染、编码器探测、进度解析
+  youtube.py               # YouTube 简介/章节、标题、博客、封面
+  pipeline.py              # 主流程 run_ai_analysis + 独立字幕生成
+  tasks.py                 # 后台任务队列（可取消）、持久化状态
+  util.py                  # 进度条 HTML、结构化结果类型等小工具
+  ui.py                    # Gradio 界面与事件绑定（demo）
+tests/                     # 时间轴 / XML / SRT 单元测试
 modal_asr_worker.py        # Modal GPU faster-whisper worker（可选）
-app_nas_modal.patch        # 给旧版 app_nas.py 加 Modal 支持的补丁（历史存档）
 api_config.example.json    # 配置模板（复制成 api_config.json 后填 Key）
 requirements.txt
 deploy/autoeditor.service  # systemd 单元示例
@@ -40,20 +54,26 @@ runtime/                   # 后台任务状态 autoeditor_current_job.json、�
 tmp/                       # ai_vad_*.wav 等临时文件
 ```
 
-## 路径约定
+## 路径 / 环境变量
 
-`app_nas.py` 顶部的常量按需修改为自己的路径：
+所有路径都在 `autoeditor/config.py`，可用环境变量覆盖（默认值与历史部署一致）：
 
-| 常量 | 默认值 | 说明 |
+| 环境变量 | 默认值 | 说明 |
 | --- | --- | --- |
-| `NAS_INPUT_DIR` | `/mnt/nas_videos/input` | 待处理视频 |
-| `NAS_OUTPUT_DIR` | `/mnt/nas_videos/output` | 导出结果（`<base>_AI_EXPORT/`） |
-| `FINISHED_VIDEO_ROOT` | `/mnt/nas_videos/成品视频` | 成品视频 / 成品字幕 |
-| `SRT_DIR` | `/mnt/nas_videos/input/srt` | 独立字幕模块目录 |
-| `APP_DIR` | `/opt/auto-editor-web` | 程序目录（config、runtime、tmp） |
-| `AUTO_EDITOR_BIN` | `/opt/auto-editor-web/venv/bin/auto-editor` | auto-editor 可执行文件 |
-| `FFMPEG_BIN` / `FFPROBE_BIN` | `/usr/bin/ffmpeg` 等 | 系统 FFmpeg |
-| `VAAPI_DEVICE` | `/dev/dri/renderD128` | Intel 核显 VAAPI，驱动 `iHD` |
+| `AUTOEDITOR_NAS_ROOT` | `/mnt/nas_videos` | NAS 根目录 |
+| `AUTOEDITOR_NAS_INPUT_DIR` | `$NAS_ROOT/input` | 待处理视频 |
+| `AUTOEDITOR_NAS_OUTPUT_DIR` | `$NAS_ROOT/output` | 导出结果（`<base>_AI_EXPORT/`） |
+| `AUTOEDITOR_FINISHED_VIDEO_ROOT` | `$NAS_ROOT/成品视频` | 成品视频 / 成品字幕 |
+| `AUTOEDITOR_MAC_NAS_ROOT` | `/Volumes/videos` | XML pathurl 里 Mac 剪映看到的路径（NAS_ROOT → 它） |
+| `AUTOEDITOR_APP_DIR` | 包目录的上一级（即 `app_nas.py` 所在目录） | 程序目录（config、runtime、tmp） |
+| `AUTOEDITOR_BIN` | `$APP_DIR/venv/bin/auto-editor` | auto-editor 可执行文件 |
+| `AUTOEDITOR_FFMPEG_BIN` / `AUTOEDITOR_FFPROBE_BIN` | `/usr/bin/ffmpeg` 等 | 系统 FFmpeg |
+| `AUTOEDITOR_MEM_TMP_DIR` | `/dev/shm/autoeditor` | FFmpeg filter 脚本临时目录 |
+| `AUTOEDITOR_VAAPI_DEVICE` / `AUTOEDITOR_VAAPI_DRIVER` | `/dev/dri/renderD128` / `iHD` | Intel 核显 VAAPI |
+| `AUTOEDITOR_LLM_CONCURRENCY` | `3` | LLM 分批请求的并发度（1 = 串行，最大 8） |
+| `AUTOEDITOR_PORT` | `9191` | Gradio 监听端口 |
+
+`SRT_DIR` = `$NAS_INPUT_DIR/srt`。
 
 ## 快速开始
 
@@ -126,6 +146,14 @@ venv/bin/modal deploy modal_asr_worker.py
 - 进度写入 `runtime/autoeditor_current_job.json`，前端每 5 秒轮询；刷新页面 / 断线不会丢。
 - 只有最终产物写 NAS，状态和临时文件留在本机，避免 SMB 卡顿和 `.smbdelete` 残留。
 - FFmpeg 的 filter 脚本放 `/dev/shm/autoeditor`（内存盘），不可用时回退到 `tmp/`。
+
+## 运行测试
+
+```bash
+python3 -m unittest discover -s tests -t . -v
+```
+
+测试覆盖：时间轴换算（`map_time_to_cut` / `map_asr_segment_to_cut_ranges`）、XML 帧率换算与 XML 生成/解析（含文件名 `& <>` 转义）、SRT 写入/读取。测试会把路径环境变量指到临时目录，不会碰真实 NAS。
 
 ## 备注
 
